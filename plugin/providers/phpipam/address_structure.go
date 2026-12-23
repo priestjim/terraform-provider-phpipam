@@ -225,120 +225,56 @@ func flattenAddress(a addresses.Address, d *schema.ResourceData) {
 // than one for the singular data source, or extracting the IDs for the plural
 // one).
 func addressSearchInSubnet(d *schema.ResourceData, meta interface{}) ([]addresses.Address, error) {
+	c := meta.(*ProviderPHPIPAMClient).addressesController
 	s := meta.(*ProviderPHPIPAMClient).subnetsController
 	result := make([]addresses.Address, 0)
 
 	subnetID := d.Get("subnet_id").(int)
 	desc := d.Get("description").(string)
 	hostname := d.Get("hostname").(string)
-	customFilter := d.Get("custom_field_filter").(map[string]interface{})
-
-	// Use server-side filtering for description and hostname when no
-	// custom_field_filter is set. This pushes filtering to SQL.
-	switch {
-	case desc != "" && len(customFilter) == 0:
-		v, err := getAddressesInSubnetFiltered(s, subnetID, "description", desc, "full")
-		if err != nil {
-			return addressSearchInSubnetClientFilter(d, meta)
-		}
-		if len(v) == 0 {
-			return result, errors.New("No addresses were found in the supplied subnet")
-		}
-		return v, nil
-
-	case hostname != "" && len(customFilter) == 0:
-		v, err := getAddressesInSubnetFiltered(s, subnetID, "hostname", hostname, "full")
-		if err != nil {
-			return addressSearchInSubnetClientFilter(d, meta)
-		}
-		if len(v) == 0 {
-			return result, errors.New("No addresses were found in the supplied subnet")
-		}
-		return v, nil
-
-	default:
-		return addressSearchInSubnetClientFilter(d, meta)
-	}
-}
-
-// addressSearchInSubnetClientFilter is the fallback for custom_field_filter
-// and as a fallback if server-side filtering is not available.
-//
-// Uses the same tiered optimization as subnetSearchInSectionClientFilter:
-// API-level filter on first custom field, then client-side for the rest,
-// using CustomFields from the response when available.
-func addressSearchInSubnetClientFilter(d *schema.ResourceData, meta interface{}) ([]addresses.Address, error) {
-	c := meta.(*ProviderPHPIPAMClient).addressesController
-	s := meta.(*ProviderPHPIPAMClient).subnetsController
-	result := make([]addresses.Address, 0)
-
-	subnetID := d.Get("subnet_id").(int)
 	search := d.Get("custom_field_filter").(map[string]interface{})
 
-	// For description/hostname (no custom fields), use unfiltered fetch
-	if len(search) == 0 {
-		v, err := s.GetAddressesInSubnet(subnetID)
-		if err != nil {
-			return result, err
-		}
-		if len(v) == 0 {
+	// With a single exact-match argument, ask phpIPAM for the matching rows
+	// only. The rows are still checked below. description and hostname
+	// together select either match, which one filter cannot express.
+	var v []addresses.Address
+	var err error
+	switch {
+	case desc != "" && hostname == "" && len(search) == 0:
+		// A filter that matches nothing leaves an empty result, the same as
+		// an unfiltered fetch with no matching rows.
+		v, err = getAddressesInSubnetFiltered(s, subnetID, "description", desc)
+	case hostname != "" && desc == "" && len(search) == 0:
+		v, err = getAddressesInSubnetFiltered(s, subnetID, "hostname", hostname)
+	default:
+		v, err = s.GetAddressesInSubnet(subnetID)
+		if err == nil && len(v) == 0 {
 			return result, errors.New("No addresses were found in the supplied subnet")
 		}
-		for _, r := range v {
-			switch {
-			case d.Get("description").(string) != "" && r.Description == d.Get("description").(string):
-				result = append(result, r)
-			case d.Get("hostname").(string) != "" && r.Hostname == d.Get("hostname").(string):
-				result = append(result, r)
-			}
-		}
-		return result, nil
 	}
-
-	// Custom field filter path: use API-level filter on first custom field
-	var filterKey, filterExpr string
-	remaining := make(map[string]interface{})
-	for k, v := range search {
-		if filterKey == "" {
-			filterKey = k
-			filterExpr = v.(string)
-		} else {
-			remaining[k] = v
-		}
-	}
-
-	// Try API-level filter with the first custom field using regex match
-	v, err := getAddressesInSubnetFiltered(s, subnetID, filterKey, "/"+filterExpr+"/", "regex")
 	if err != nil {
-		// Fall back to unfiltered fetch
-		v, err = s.GetAddressesInSubnet(subnetID)
-		if err != nil {
-			return result, err
-		}
-		remaining = search
+		return result, err
 	}
 
-	if len(v) == 0 {
-		return result, errors.New("No addresses were found in the supplied subnet")
-	}
-
-	// Filter remaining custom fields client-side
 	for _, r := range v {
-		// Use CustomFields from response when available (app_nest_custom_fields)
-		var fields map[string]interface{}
-		if r.CustomFields != nil && len(r.CustomFields) > 0 {
-			fields = r.CustomFields
-		} else {
-			fields, err = c.GetAddressCustomFields(r.ID)
-			if err != nil {
-				return result, err
-			}
-		}
-
-		if len(remaining) == 0 {
+		switch {
+		// Double-assert that we don't have empty strings in the conditionals
+		// to ensure there there is no edge cases with matching zero values.
+		case desc != "" && r.Description == desc:
 			result = append(result, r)
-		} else {
-			matched, err := customFieldFilter(fields, remaining)
+		case hostname != "" && r.Hostname == hostname:
+			result = append(result, r)
+		case len(search) > 0:
+			// Use nested custom fields when the API returns them
+			// (app_nest_custom_fields), else fetch them per address.
+			fields := r.CustomFields
+			if len(fields) == 0 {
+				fields, err = c.GetAddressCustomFields(r.ID)
+				if err != nil {
+					return result, err
+				}
+			}
+			matched, err := customFieldFilter(fields, search)
 			if err != nil {
 				return result, err
 			}

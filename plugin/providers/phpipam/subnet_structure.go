@@ -356,144 +356,34 @@ func subnetSearchInSection(d *schema.ResourceData, meta interface{}) ([]subnets.
 	result := make([]subnets.Subnet, 0)
 
 	sectionID := d.Get("section_id").(int)
-	descMatch := d.Get("description_match").(string)
 	desc := d.Get("description").(string)
-	customFilter := d.Get("custom_field_filter").(map[string]interface{})
 
-	// Use server-side filtering for description and description_match when
-	// no custom_field_filter is set. This pushes filtering to SQL, avoiding
-	// fetching and iterating all subnets in the section client-side.
-	switch {
-	case descMatch != "" && len(customFilter) == 0:
-		// Regex match: use filter_match=regex with PCRE-delimited pattern
-		v, err := getSubnetsInSectionFiltered(s, sectionID, "description", "/"+descMatch+"/", "regex")
-		if err != nil {
-			// Fall back to client-side filtering if the API doesn't support it
-			return subnetSearchInSectionClientFilter(d, meta)
-		}
-		if len(v) == 0 {
-			return result, errors.New("No subnets were found in the supplied section")
-		}
-		return v, nil
-
-	case desc != "" && len(customFilter) == 0:
-		// Exact match: use filter_match=full
-		v, err := getSubnetsInSectionFiltered(s, sectionID, "description", desc, "full")
-		if err != nil {
-			return subnetSearchInSectionClientFilter(d, meta)
-		}
-		if len(v) == 0 {
-			return result, errors.New("No subnets were found in the supplied section")
-		}
-		return v, nil
-
-	default:
-		// Custom field filter or other cases: fall back to client-side filtering
-		return subnetSearchInSectionClientFilter(d, meta)
-	}
-}
-
-// subnetSearchInSectionClientFilter is the fallback for custom_field_filter
-// and as a fallback if server-side filtering is not available.
-//
-// For custom_field_filter, this uses a tiered optimization strategy:
-//  1. If only one custom field is filtered, push it to the API via filter_by
-//     (phpIPAM supports custom field names in filter_by), then verify any
-//     remaining matches client-side using CustomFields from the response.
-//  2. For multiple custom fields, use the first field as an API filter to
-//     reduce the result set, then filter the rest client-side.
-//  3. Use CustomFields from the bulk response when available (requires
-//     app_nest_custom_fields enabled in phpIPAM API app), avoiding the N+1
-//     per-resource API calls entirely.
-func subnetSearchInSectionClientFilter(d *schema.ResourceData, meta interface{}) ([]subnets.Subnet, error) {
-	c := meta.(*ProviderPHPIPAMClient).subnetsController
-	s := meta.(*ProviderPHPIPAMClient).sectionsController
-	result := make([]subnets.Subnet, 0)
-
-	sectionID := d.Get("section_id").(int)
-	search := d.Get("custom_field_filter").(map[string]interface{})
-
-	// For description/description_match (no custom fields), use unfiltered fetch
-	if len(search) == 0 {
-		v, err := s.GetSubnetsInSection(sectionID)
-		if err != nil {
-			return result, err
-		}
-		if len(v) == 0 {
-			return result, errors.New("No subnets were found in the supplied section")
-		}
-		for _, r := range v {
-			switch {
-			case d.Get("description_match").(string) != "":
-				if matched, _ := regexp.MatchString(d.Get("description_match").(string), r.Description); matched {
-					result = append(result, r)
-				}
-			case d.Get("description").(string) != "" && r.Description == d.Get("description").(string):
-				result = append(result, r)
-			}
-		}
-		return result, nil
-	}
-
-	// Custom field filter path: use API-level filter on first custom field
-	// to reduce the result set, then filter remaining fields client-side.
-	var filterKey, filterExpr string
-	remaining := make(map[string]interface{})
-	for k, v := range search {
-		if filterKey == "" {
-			filterKey = k
-			filterExpr = v.(string)
-		} else {
-			remaining[k] = v
-		}
-	}
-
-	// Try API-level filter with the first custom field using regex match
-	v, err := getSubnetsInSectionFiltered(s, sectionID, filterKey, "/"+filterExpr+"/", "regex")
-	if err != nil {
-		// Fall back to unfiltered fetch if the API doesn't support this field
+	// An exact description match can be narrowed down by phpIPAM. The rows
+	// are still checked below. Regular expressions are matched here only,
+	// as phpIPAM uses PCRE, which does not match the same strings as Go's
+	// regexp.
+	var v []subnets.Subnet
+	var err error
+	if desc != "" && d.Get("description_match").(string) == "" && len(d.Get("custom_field_filter").(map[string]interface{})) == 0 {
+		// A filter that matches nothing leaves an empty result, the same as
+		// an unfiltered fetch with no matching rows.
+		v, err = getSubnetsInSectionFiltered(s, sectionID, "description", desc)
+	} else {
 		v, err = s.GetSubnetsInSection(sectionID)
+		if err == nil && len(v) == 0 {
+			return result, errors.New("No subnets were found in the supplied section")
+		}
+	}
+	if err != nil {
+		return result, err
+	}
+	for _, r := range v {
+		matched, err := subnetMatchesFilter(d, meta, r)
 		if err != nil {
 			return result, err
 		}
-		// Reset: need to check all fields client-side
-		remaining = search
-	}
-
-	if len(v) == 0 {
-		return result, errors.New("No subnets were found in the supplied section")
-	}
-
-	// Filter remaining custom fields client-side
-	for _, r := range v {
-		if r.IsFolder {
-			continue
-		}
-
-		// If CustomFields is populated (app_nest_custom_fields enabled),
-		// use it directly — no extra API calls needed.
-		var fields map[string]interface{}
-		if r.CustomFields != nil && len(r.CustomFields) > 0 {
-			fields = r.CustomFields
-		} else {
-			// Fallback: fetch custom fields per resource (legacy N+1 path)
-			fields, err = c.GetSubnetCustomFields(r.ID)
-			if err != nil {
-				return result, err
-			}
-		}
-
-		if len(remaining) == 0 {
-			// API filter already matched the only custom field
+		if matched {
 			result = append(result, r)
-		} else {
-			matched, err := customFieldFilter(fields, remaining)
-			if err != nil {
-				return result, err
-			}
-			if matched {
-				result = append(result, r)
-			}
 		}
 	}
 	return result, nil
